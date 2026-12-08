@@ -1,6 +1,6 @@
 
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   type ExtensionAPI,
   type ExtensionContext,
@@ -31,6 +31,7 @@ const COMPACTION_OBSERVATION_NAME = "Compaction";
 const BRANCH_SUMMARY_OBSERVATION_NAME = "Branch Summary";
 const TOOL_USAGE_OBSERVATION_NAME = "Tool LLM Usage";
 const BASE_TAGS = ["pi"];
+const TRACE_NAME_TEMPLATE = process.env.PI_LANGFUSE_TRACE_NAME?.trim() ?? "";
 
 // A data: URI is only worth emitting if the processor swaps it for a media
 // reference; with uploads off it stays in the span as full base64.
@@ -105,6 +106,46 @@ function readParentIds(env: NodeJS.ProcessEnv): ParentIds | undefined {
   if (!traceId && !spanId) return undefined;
   if (!isUsableTraceId(traceId) || !isUsableSpanId(spanId)) return undefined;
   return { traceId, spanId, source: "subagent" };
+}
+
+// ---------------------------------------------------------------------------
+// Trace name
+// ---------------------------------------------------------------------------
+
+export type TraceNameFields = Partial<Record<"project" | "repo" | "branch" | "worktree", string>>;
+
+export const GIT_LOCATION_ARGS = [
+  "rev-parse",
+  "--path-format=absolute",
+  "--git-dir",
+  "--git-common-dir",
+  "--show-toplevel",
+];
+
+/**
+ * Read `git rev-parse` output for GIT_LOCATION_ARGS. {repo} is the main
+ * repository folder, the same in every linked worktree; {worktree} is the
+ * linked worktree folder and stays empty in the main checkout.
+ */
+export function parseGitLocation(stdout: string): TraceNameFields {
+  const [gitDir, commonDir, toplevel] = stdout.trim().split("\n").map((line) => line.trim());
+  if (!gitDir || !commonDir || !toplevel) return {};
+  // Main checkout or submodule: the checkout itself names the repository.
+  if (gitDir === commonDir) return { repo: basename(toplevel), worktree: "" };
+  // Linked worktree: name the repository that owns the shared git dir.
+  const repo =
+    basename(commonDir) === ".git" ? basename(dirname(commonDir)) : basename(commonDir).replace(/\.git$/, "");
+  return { repo, worktree: basename(toplevel) };
+}
+
+/** Render a trace name template; unknown placeholders render empty. */
+export function renderTraceName(template: string, fields: TraceNameFields): string {
+  const name = template
+    .replace(/\{(\w+)\}/g, (_match, key: string) =>
+      Object.hasOwn(fields, key) ? (fields[key as keyof TraceNameFields] ?? "") : "",
+    )
+    .trim();
+  return name || TRACE_NAME;
 }
 
 // ---------------------------------------------------------------------------
@@ -689,6 +730,7 @@ export default function (pi: ExtensionAPI) {
   let state: PromptState | undefined;
   let traceAttributes: TraceAttributes = {};
   let gitBranch: string | undefined;
+  let gitLocation: TraceNameFields = {};
   let sessionHadImages = false;
   let fallbackTurnCounter = 0;
   let lastPromptText = "";
@@ -832,7 +874,26 @@ export default function (pi: ExtensionAPI) {
     } catch {
       gitBranch = undefined;
     }
+    if (TRACE_NAME_TEMPLATE) {
+      try {
+        const result = await pi.exec("git", GIT_LOCATION_ARGS, { timeout: 1000 });
+        gitLocation = result.code === 0 ? parseGitLocation(result.stdout) : {};
+      } catch {
+        gitLocation = {};
+      }
+    }
   });
+
+  const traceName = (cwd: string): string => {
+    if (!TRACE_NAME_TEMPLATE) return TRACE_NAME;
+    const project = basename(cwd);
+    return renderTraceName(TRACE_NAME_TEMPLATE, {
+      project,
+      repo: project,
+      ...(gitBranch ? { branch: gitBranch } : {}),
+      ...gitLocation,
+    });
+  };
 
   pi.on("before_agent_start", (event, ctx) => {
     debug("before_agent_start");
@@ -850,7 +911,7 @@ export default function (pi: ExtensionAPI) {
     traceAttributes = externalTrace
       ? {}
       : {
-          ...(isSubagent ? {} : { [LangfuseOtelSpanAttributes.TRACE_NAME]: TRACE_NAME }),
+          ...(isSubagent ? {} : { [LangfuseOtelSpanAttributes.TRACE_NAME]: traceName(ctx.cwd) }),
           [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: isSubagent
             ? (inheritedParent!.sessionId ?? sessionId)
             : sessionId,
