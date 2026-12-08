@@ -5,8 +5,9 @@
  * session grouping and turn numbering.
  */
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { realpathSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
   type Capture,
@@ -112,6 +113,28 @@ describe("integration: pi -> extension -> Langfuse export", () => {
     mock = await startMockProvider();
   });
   after(() => mock.close());
+
+  it("names the trace from PI_LANGFUSE_TRACE_NAME and the workspace repository", async () => {
+    const capture = await startCaptureServer();
+    try {
+      const sandbox = createSandbox(mock.port);
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: sandbox.workspace });
+      git("init", "-q", "-b", "trace-branch");
+      git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init");
+      const result = await runPi(sandbox, "Explore this project and summarize it", {
+        env: { ...buildLangfuseEnv(capture), PI_LANGFUSE_TRACE_NAME: "{repo}@{branch} · pi" },
+      });
+      assert.equal(result.status, 0, `pi failed: ${result.stderr}`);
+      await waitForRequests(capture, 1);
+      const [root] = findSpansByName(capture.spans(), "Conversational Turn");
+      assert.equal(
+        root!.attrs["langfuse.trace.name"],
+        `${basename(realpathSync(sandbox.workspace))}@trace-branch · pi`,
+      );
+    } finally {
+      await capture.close();
+    }
+  });
 
   it("exports the Claude-hook-shaped trace tree for a happy-path prompt", async () => {
     const capture = await startCaptureServer();

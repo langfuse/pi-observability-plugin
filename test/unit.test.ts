@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import {
   extractText,
@@ -18,6 +22,9 @@ import {
   toChatMlMessage,
   type ChatMlMessage,
   type PiUsage,
+  GIT_LOCATION_ARGS,
+  parseGitLocation,
+  renderTraceName,
 } from "../src/index.ts";
 
 describe("createSecretRedactor", () => {
@@ -797,5 +804,85 @@ describe("extractThinking", () => {
   it("keeps a long reasoning block whole", () => {
     const parts = extractThinking([{ type: "thinking", thinking: "z".repeat(120_000) }]);
     assert.equal(parts[0]!.content.length, 120_000);
+  });
+});
+
+const git = (cwd: string, ...args: string[]): string =>
+  execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+
+function repoWithWorktree(): { main: string; worktree: string } {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-trace-name-")));
+  const main = join(root, "myrepo");
+  mkdirSync(main);
+  git(main, "init", "-q", "-b", "main");
+  git(main, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init");
+  const worktree = join(root, "myrepo-feature");
+  git(main, "worktree", "add", "-q", "-b", "feature", worktree);
+  return { main, worktree };
+}
+
+describe("parseGitLocation", () => {
+  const { main, worktree } = repoWithWorktree();
+
+  it("names the repository in the main checkout", () => {
+    assert.deepEqual(parseGitLocation(git(main, ...GIT_LOCATION_ARGS)), {
+      repo: "myrepo",
+      worktree: "",
+    });
+  });
+
+  it("names the main repository from a linked worktree", () => {
+    assert.deepEqual(parseGitLocation(git(worktree, ...GIT_LOCATION_ARGS)), {
+      repo: "myrepo",
+      worktree: "myrepo-feature",
+    });
+  });
+
+  it("names the repository from a subdirectory", () => {
+    const sub = join(main, "pkg");
+    mkdirSync(sub, { recursive: true });
+    assert.equal(parseGitLocation(git(sub, ...GIT_LOCATION_ARGS)).repo, "myrepo");
+  });
+
+  it("does not report a submodule as a worktree", () => {
+    git(main, "-c", "protocol.file.allow=always", "submodule", "add", "-q", main, "vendored");
+    assert.deepEqual(parseGitLocation(git(join(main, "vendored"), ...GIT_LOCATION_ARGS)), {
+      repo: "vendored",
+      worktree: "",
+    });
+  });
+
+  it("drops the .git suffix for a worktree of a bare repository", () => {
+    const root = dirname(main);
+    const bare = join(root, "shared.git");
+    git(root, "clone", "-q", "--bare", main, bare);
+    const wt = join(root, "shared-wt");
+    git(bare, "worktree", "add", "-q", wt, "main");
+    assert.deepEqual(parseGitLocation(git(wt, ...GIT_LOCATION_ARGS)), { repo: "shared", worktree: "shared-wt" });
+  });
+
+  it("returns nothing for empty output", () => {
+    assert.deepEqual(parseGitLocation(""), {});
+  });
+});
+
+describe("renderTraceName", () => {
+  it("fills known placeholders", () => {
+    assert.equal(
+      renderTraceName("{repo}@{branch} [{worktree}] pi", { repo: "r", branch: "b", worktree: "w" }),
+      "r@b [w] pi",
+    );
+  });
+
+  it("renders unknown or missing placeholders empty", () => {
+    assert.equal(renderTraceName("{repo}:{branch}:{nope}:{constructor}", { repo: "r" }), "r:::");
+  });
+
+  it("keeps the default name when the template renders empty", () => {
+    assert.equal(renderTraceName(" {branch} ", {}), "Pi Turn");
+  });
+
+  it("leaves text that is not a placeholder alone", () => {
+    assert.equal(renderTraceName("{repo} {not closed", { repo: "r" }), "r {not closed");
   });
 });
