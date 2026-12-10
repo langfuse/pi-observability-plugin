@@ -28,6 +28,8 @@ Langfuse as its own trace:
   render inside the trace.
 - **Subagents**: Pi processes spawned by other extensions nest under the turn
   that started them.
+- **Nested tool calls**: calls a tool makes through another tool, such as
+  codemode's, nest under that tool.
 
 ## Prerequisites
 
@@ -106,6 +108,17 @@ genuinely missing. To remove stored keys, delete `~/.pi/agent/langfuse.json`.
 
 `pi remove` needs the same source you installed from. For a local checkout, see
 [Development](#development).
+
+## Trace context for other extensions
+
+During a traced turn, `globalThis[Symbol.for("langfuse.pi-observability.traceContext")].current(hint?)`
+returns `{ traceId, spanId, sampled }` for a running tool call, or for the turn.
+Only innermost calls count, so a nested call wins over the tool that made it. A
+hint `{ toolName, args }` picks the call with that name and arguments, else the
+only call with that name; without a match, the one innermost call is used when
+there is exactly one. An extension can send it as a W3C `traceparent` header so
+a remote service, such as an MCP server with OpenTelemetry, joins the trace under
+the tool call that reached it.
 
 ## Development
 
