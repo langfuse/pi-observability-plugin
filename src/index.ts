@@ -120,6 +120,24 @@ export interface LangfuseConfig {
   release?: string;
 }
 
+/**
+ * The provider and model that answered, from the assistant message. A virtual model (a router such
+ * as `router/auto`) is only the selection, so it is kept as `selected_provider`/`selected_model`.
+ */
+export function routedModelMetadata(
+  message: { provider?: string; model?: string },
+  selected?: { provider: string; id: string },
+): Record<string, string> {
+  const metadata: Record<string, string> = {};
+  if (message.provider) metadata.provider = message.provider;
+  if (message.model) metadata.model = message.model;
+  if (selected && (selected.provider !== message.provider || selected.id !== message.model)) {
+    metadata.selected_provider = selected.provider;
+    metadata.selected_model = selected.id;
+  }
+  return metadata;
+}
+
 export function loadConfig(): LangfuseConfig | undefined {
   // Kill switch: wins over both env keys and the config file.
   if ((process.env.LANGFUSE_TRACING_ENABLED ?? "").trim().toLowerCase() === "false") {
@@ -964,7 +982,7 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  pi.on("message_end", (event) => {
+  pi.on("message_end", (event, ctx) => {
     if (!state) return;
     const message = event.message as {
       role: string;
@@ -987,6 +1005,7 @@ export default function (pi: ExtensionAPI) {
     const thinking = extractThinking(message.content);
     const isError = message.stopReason === "error" || message.stopReason === "aborted";
     if (message.stopReason === "error") state.sawError = true;
+    const routed = routedModelMetadata(message, ctx.model);
 
     gen.obs.update({
       output: {
@@ -1005,6 +1024,7 @@ export default function (pi: ExtensionAPI) {
           }
         : {}),
       metadata: {
+        ...routed,
         tool_count: tools.length,
         ...(message.stopReason ? { stop_reason: message.stopReason } : {}),
         ...(message.responseId ? { response_id: message.responseId } : {}),
@@ -1018,6 +1038,10 @@ export default function (pi: ExtensionAPI) {
     gen.obs.end();
     gen.finished = true;
     state.openGeneration = undefined;
+    // The turn opened with the selected model; record what answered last.
+    try {
+      state.root.update({ metadata: routed });
+    } catch {}
     if (text) state.lastAssistantText = text;
     state.pendingToolResults = [];
   });
