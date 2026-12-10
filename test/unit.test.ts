@@ -4,6 +4,7 @@ import {
   extractText,
   readInheritedParent,
   parseTraceparent,
+  selectTraceContext,
   buildCostDetails,
   describeImage,
   extractImages,
@@ -797,5 +798,63 @@ describe("extractThinking", () => {
   it("keeps a long reasoning block whole", () => {
     const parts = extractThinking([{ type: "thinking", thinking: "z".repeat(120_000) }]);
     assert.equal(parts[0]!.content.length, 120_000);
+  });
+});
+
+describe("selectTraceContext", () => {
+  const span = (spanId: string, traceFlags = 1) => ({
+    otelSpan: { spanContext: () => ({ traceId: "a".repeat(32), spanId, traceFlags }) },
+  });
+  const root = span("1".repeat(16));
+  const tool = (spanId: string, name: string, args: unknown = {}, parentId?: string) => ({
+    obs: span(spanId),
+    name,
+    args,
+    ...(parentId ? { parentId } : {}),
+  });
+
+  it("is undefined outside a turn", () => {
+    assert.equal(selectTraceContext(undefined, new Map()), undefined);
+  });
+
+  it("uses the turn root when no tool or several unrelated tools run", () => {
+    assert.equal(selectTraceContext(root, new Map())?.spanId, "1".repeat(16));
+    const tools = new Map([
+      ["a", tool("2".repeat(16), "read")],
+      ["b", tool("3".repeat(16), "bash")],
+    ]);
+    assert.equal(selectTraceContext(root, tools)?.spanId, "1".repeat(16));
+  });
+
+  it("uses the one running tool and reports sampling", () => {
+    assert.deepEqual(selectTraceContext(root, new Map([["a", tool("2".repeat(16), "read")]])), {
+      traceId: "a".repeat(32),
+      spanId: "2".repeat(16),
+      sampled: true,
+    });
+    assert.equal(selectTraceContext(span("1".repeat(16), 0), new Map())?.sampled, false);
+  });
+
+  it("uses the nested call, not the tool that made it", () => {
+    const tools = new Map([
+      ["c", tool("2".repeat(16), "codemode")],
+      ["n", tool("3".repeat(16), "mcp__docs__search", { query: "x" }, "c")],
+    ]);
+    assert.equal(selectTraceContext(root, tools)?.spanId, "3".repeat(16));
+  });
+
+  it("picks the hinted call among parallel ones by name, then by arguments", () => {
+    const tools = new Map([
+      ["c", tool("2".repeat(16), "codemode")],
+      ["s1", tool("3".repeat(16), "mcp__docs__search", { query: "a", limit: 1 }, "c")],
+      ["s2", tool("4".repeat(16), "mcp__docs__search", { query: "b" }, "c")],
+      ["k", tool("5".repeat(16), "mcp__docs__skills", {}, "c")],
+    ]);
+    assert.equal(selectTraceContext(root, tools, { toolName: "mcp__docs__skills" })?.spanId, "5".repeat(16));
+    assert.equal(
+      selectTraceContext(root, tools, { toolName: "mcp__docs__search", args: { limit: 1, query: "a" } })?.spanId,
+      "3".repeat(16),
+    );
+    assert.equal(selectTraceContext(root, tools, { toolName: "mcp__docs__search" })?.spanId, "1".repeat(16));
   });
 });

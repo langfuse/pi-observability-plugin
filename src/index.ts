@@ -120,6 +120,66 @@ export interface LangfuseConfig {
   release?: string;
 }
 
+/**
+ * Where outbound calls find the active span: `globalThis[TRACE_CONTEXT_KEY].current(hint?)`. Other
+ * extensions use it to send a W3C `traceparent` so remote services (for example an MCP server)
+ * join the turn's trace.
+ */
+export const TRACE_CONTEXT_KEY = Symbol.for("langfuse.pi-observability.traceContext");
+
+export interface PiTraceContext {
+  traceId: string;
+  spanId: string;
+  sampled: boolean;
+}
+
+type SpanContextSource = { otelSpan: { spanContext(): { traceId: string; spanId: string; traceFlags: number } } };
+
+/** An open tool span as {@link selectTraceContext} sees it. */
+export interface OpenToolSpan {
+  obs: SpanContextSource;
+  name: string;
+  args: unknown;
+  parentId?: string;
+}
+
+/** Which tool call an outbound request belongs to, when the caller can tell: Pi's tool name and its arguments. */
+export interface TraceContextHint {
+  toolName?: string;
+  args?: unknown;
+}
+
+/** JSON with object keys sorted, so equal arguments compare equal whatever their key order. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, inner: unknown) =>
+    inner && typeof inner === "object" && !Array.isArray(inner)
+      ? Object.fromEntries(Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : inner,
+  );
+}
+
+/**
+ * The span an outbound call should parent to. Only innermost open tools qualify: a call a tool made
+ * through another (codemode's nested calls) leaves both open. The hint picks the tool with that name
+ * and those arguments, else the only one with that name; without a match, the one innermost tool;
+ * else the turn root, since Pi runs tool calls in parallel.
+ */
+export function selectTraceContext(
+  root: SpanContextSource | undefined,
+  openTools: ReadonlyMap<string, OpenToolSpan>,
+  hint?: TraceContextHint,
+): PiTraceContext | undefined {
+  if (!root) return undefined;
+  const parents = new Set([...openTools.values()].map((tool) => tool.parentId));
+  const leaves = [...openTools].filter(([id]) => !parents.has(id)).map(([, tool]) => tool);
+  const named = hint?.toolName ? leaves.filter((tool) => tool.name === hint.toolName) : [];
+  const exact =
+    hint?.args === undefined ? [] : named.filter((tool) => canonicalJson(tool.args) === canonicalJson(hint.args));
+  const tool = [exact, named, leaves].find((candidates) => candidates.length === 1)?.[0];
+  const ctx = (tool?.obs ?? root).otelSpan.spanContext();
+  return { traceId: ctx.traceId, spanId: ctx.spanId, sampled: (ctx.traceFlags & TraceFlags.SAMPLED) !== 0 };
+}
+
 export function loadConfig(): LangfuseConfig | undefined {
   // Kill switch: wins over both env keys and the config file.
   if ((process.env.LANGFUSE_TRACING_ENABLED ?? "").trim().toLowerCase() === "false") {
@@ -659,7 +719,7 @@ interface PromptState {
   turnNumber: number;
   generationCount: number;
   openGeneration?: OpenGeneration;
-  openTools: Map<string, { obs: LangfuseTool; name: string; startedAt: Date }>;
+  openTools: Map<string, { obs: LangfuseTool; name: string; startedAt: Date; args: unknown; parentId?: string }>;
   pendingToolResults: Array<{ tool_call_id: string; name: string; content: string }>;
   lastAssistantText?: string;
   sawError: boolean;
@@ -687,6 +747,10 @@ export default function (pi: ExtensionAPI) {
 
   let runtime: Runtime | undefined;
   let state: PromptState | undefined;
+  (globalThis as Record<symbol, unknown>)[TRACE_CONTEXT_KEY] = {
+    current: (hint?: TraceContextHint): PiTraceContext | undefined =>
+      selectTraceContext(state?.root, state?.openTools ?? new Map(), hint),
+  };
   let traceAttributes: TraceAttributes = {};
   let gitBranch: string | undefined;
   let sessionHadImages = false;
@@ -1034,7 +1098,10 @@ export default function (pi: ExtensionAPI) {
         (uri) => `[data uri ~${Math.floor((uri.length * 3) / 4 / 1024)}KB]`,
       );
     }
-    const obs = state.root.startObservation(
+    // A call another tool made (codemode's nested calls) nests under that tool's span.
+    const parentId = (event as { parentToolCallId?: string }).parentToolCallId;
+    const parent = (parentId && state.openTools.get(parentId)?.obs) || state.root;
+    const obs = parent.startObservation(
       `${TOOL_PREFIX} ${event.toolName}`,
       {
         input,
@@ -1045,7 +1112,13 @@ export default function (pi: ExtensionAPI) {
       },
       { asType: "tool" },
     );
-    state.openTools.set(event.toolCallId, { obs, name: event.toolName, startedAt: new Date() });
+    state.openTools.set(event.toolCallId, {
+      obs,
+      name: event.toolName,
+      startedAt: new Date(),
+      args: event.args,
+      ...(parentId ? { parentId } : {}),
+    });
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
