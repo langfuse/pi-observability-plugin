@@ -4,6 +4,7 @@ import {
   extractText,
   readInheritedParent,
   parseTraceparent,
+  routedModelMetadata,
   buildCostDetails,
   describeImage,
   extractImages,
@@ -797,5 +798,23 @@ describe("extractThinking", () => {
   it("keeps a long reasoning block whole", () => {
     const parts = extractThinking([{ type: "thinking", thinking: "z".repeat(120_000) }]);
     assert.equal(parts[0]!.content.length, 120_000);
+  });
+});
+
+describe("routedModelMetadata", () => {
+  it("records the routed model and keeps a virtual selection beside it", () => {
+    assert.deepEqual(routedModelMetadata({ provider: "openai", model: "gpt-6.1-terra" }, { provider: "router", id: "auto" }), {
+      provider: "openai",
+      model: "gpt-6.1-terra",
+      selected_provider: "router",
+      selected_model: "auto",
+    });
+  });
+
+  it("omits the selection when it answered itself", () => {
+    assert.deepEqual(routedModelMetadata({ provider: "openai", model: "gpt-6.2-sol" }, { provider: "openai", id: "gpt-6.2-sol" }), {
+      provider: "openai",
+      model: "gpt-6.2-sol",
+    });
   });
 });

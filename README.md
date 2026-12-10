@@ -28,6 +28,9 @@ Langfuse as its own trace:
   render inside the trace.
 - **Subagents**: Pi processes spawned by other extensions nest under the turn
   that started them.
+- **Routed models**: when the selected model is a router (a virtual model), each
+  generation and the turn record the provider and model that answered, and keep
+  the selection as `selected_provider` and `selected_model`.
 
 ## Prerequisites
 
