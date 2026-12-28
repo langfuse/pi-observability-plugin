@@ -47,6 +47,16 @@ To try it for a single run, without installing:
 pi -e npm:@langfuse/pi-observability-plugin
 ```
 
+[oh-my-pi](https://github.com/can1357/oh-my-pi) loads Pi extensions, so the
+same package works there. Its `task` tool runs subagents inside the same
+process, and they nest under the turn that started them:
+
+```bash
+omp plugin install @langfuse/pi-observability-plugin
+```
+
+On oh-my-pi, put the credentials file at `~/.omp/agent/langfuse.json`.
+
 ## Add your Langfuse credentials
 
 Create a credentials file at `~/.pi/agent/langfuse.json`:
