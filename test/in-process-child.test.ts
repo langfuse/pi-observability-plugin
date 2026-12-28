@@ -1,10 +1,3 @@
-/**
- * In-process subagents: an orchestrator extension runs the child agent as a
- * second AgentSession in the same pi process, which loads this extension again
- * and disposes it with session_shutdown "quit". The parent's spans must keep
- * exporting after that, and each child must nest under the turn that spawned
- * it, not under a sibling.
- */
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";

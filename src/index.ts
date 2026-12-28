@@ -49,15 +49,6 @@ const ENV_PARENT_EXTERNAL_TRACE = "LANGFUSE_PI_PARENT_EXTERNAL_TRACE";
 const HEX_TRACE_ID = /^[0-9a-f]{32}$/;
 const HEX_SPAN_ID = /^[0-9a-f]{16}$/;
 
-// Active turn roots of the sessions in this process. An in-process subagent
-// (a second AgentSession in the same process) finds its parent turn here
-// through the parentSession of its session header. The env handoff cannot do
-// this: process.env is shared, so it holds whichever turn published last,
-// e.g. a sibling subagent. Keyed by session id and by session file, because pi
-// writes the parent's file path into the header and orchestrators may write
-// the parent's session id. Kept on globalThis, like the tracer slot of
-// @langfuse/tracing, so sessions that load their own copy of this module
-// still share it.
 interface InProcessParent {
   root: LangfuseSpan;
   sessionId: string;
@@ -638,17 +629,6 @@ interface Runtime {
   shutdown: boolean;
 }
 
-/**
- * @langfuse/tracing resolves its tracer from one process-global slot, and every
- * session in the process (a parent plus its in-process subagents) owns its own
- * provider. Point the slot at this session's provider right before each
- * synchronous startObservation call, so a span never lands on another
- * session's provider, which that session may already have shut down.
- */
-function bindProvider(runtime: Runtime): void {
-  setLangfuseTracerProvider(runtime.provider);
-}
-
 function isLangfuseSpan(span: { attributes: Record<string, unknown> }): boolean {
   const observationType = span.attributes["langfuse.observation.type"];
   return typeof observationType === "string";
@@ -682,8 +662,6 @@ function createRuntime(
     sampler: new AlwaysOnSampler(),
     spanLimits: { attributeValueLengthLimit: Infinity, attributeCountLimit: Infinity },
   });
-  // No setLangfuseTracerProvider here: bindProvider() points the global slot
-  // at this provider before each span start.
   return { processor, provider, shutdown: false };
 }
 
@@ -700,7 +678,6 @@ interface OpenGeneration {
 
 interface PromptState {
   root: LangfuseSpan;
-  /** Keys this turn is registered under in IN_PROCESS_PARENTS. */
   registryKeys: string[];
   turnNumber: number;
   generationCount: number;
@@ -895,8 +872,6 @@ export default function (pi: ExtensionAPI) {
     const userText = [event.prompt, ...promptImages.map(describeImage)].filter(Boolean).join("\n");
     lastPromptText = userText;
     lastContextHistory = undefined;
-    // A parent turn in this process wins over the env handoff, which a
-    // sibling subagent may have overwritten.
     const parentSession = ctx.sessionManager.getHeader()?.parentSession;
     const effectiveParent = (parentSession && lookupInProcessParent(parentSession)) || inheritedParent;
     const turnExternalTrace = effectiveParent?.externalTrace ?? false;
@@ -913,7 +888,7 @@ export default function (pi: ExtensionAPI) {
           ...(config.userId ? { [LangfuseOtelSpanAttributes.TRACE_USER_ID]: config.userId } : {}),
         };
 
-    bindProvider(rt);
+    setLangfuseTracerProvider(rt.provider);
     const root = startObservation(
       isSubagent ? SUBAGENT_ROOT_OBSERVATION_NAME : ROOT_OBSERVATION_NAME,
       {
@@ -996,7 +971,7 @@ export default function (pi: ExtensionAPI) {
         ? baseInput
         : undefined;
 
-    bindProvider(ensureRuntime());
+    setLangfuseTracerProvider(ensureRuntime().provider);
     const obs = state.root.startObservation(
       GENERATION_PREFIX,
       {
@@ -1099,7 +1074,7 @@ export default function (pi: ExtensionAPI) {
         (uri) => `[data uri ~${Math.floor((uri.length * 3) / 4 / 1024)}KB]`,
       );
     }
-    bindProvider(ensureRuntime());
+    setLangfuseTracerProvider(ensureRuntime().provider);
     const obs = state.root.startObservation(
       `${TOOL_PREFIX} ${event.toolName}`,
       {
@@ -1127,7 +1102,7 @@ export default function (pi: ExtensionAPI) {
     state.turnImages.push(...images);
 
     if (result?.usage) {
-      bindProvider(ensureRuntime());
+      setLangfuseTracerProvider(ensureRuntime().provider);
       const usageObs = startObservation(
         TOOL_USAGE_OBSERVATION_NAME,
         {
@@ -1185,7 +1160,7 @@ export default function (pi: ExtensionAPI) {
     startedAt?: Date,
   ): void => {
     if (state) {
-      bindProvider(ensureRuntime());
+      setLangfuseTracerProvider(ensureRuntime().provider);
       const obs = startObservation(name, attributes, {
         asType: "generation",
         parentSpanContext: state.root.otelSpan.spanContext(),
@@ -1197,7 +1172,7 @@ export default function (pi: ExtensionAPI) {
     // ensureRuntime is otherwise only called in before_agent_start; an idle
     // /compact in a fresh process would hit the unset tracer provider.
     const sessionId = ctx.sessionManager.getSessionId();
-    bindProvider(ensureRuntime());
+    setLangfuseTracerProvider(ensureRuntime().provider);
     traceAttributes = externalTrace
       ? {}
       : {

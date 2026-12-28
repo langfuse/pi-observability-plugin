@@ -1,12 +1,3 @@
-/**
- * Test subagent tool that runs the child agent in the same process, the way
- * orchestration extensions do: a second AgentSession built with the pi SDK,
- * with this extension loaded again, and disposed through
- * AgentSessionRuntime.dispose(), which emits session_shutdown "quit".
- *
- * TEST_SUBAGENT_OVERLAP=1 starts a second child while the first child's turn
- * is still open, so the second child must not attach to the first one.
- */
 import {
   type CreateAgentSessionRuntimeFactory,
   type ExtensionAPI,
