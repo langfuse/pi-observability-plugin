@@ -26,8 +26,9 @@ Langfuse as its own trace:
   when the call fails.
 - **Images**: images you add to a prompt are uploaded as Langfuse media and
   render inside the trace.
-- **Subagents**: Pi processes spawned by other extensions nest under the turn
-  that started them.
+- **Subagents**: Pi processes spawned by other extensions, and subagent
+  sessions they run inside the same Pi process, nest under the turn that
+  started them.
 
 ## Prerequisites
 
@@ -45,6 +46,16 @@ To try it for a single run, without installing:
 ```bash
 pi -e npm:@langfuse/pi-observability-plugin
 ```
+
+[oh-my-pi](https://github.com/can1357/oh-my-pi) loads Pi extensions, so the
+same package works there. Its `task` tool runs subagents inside the same
+process, and they nest under the turn that started them:
+
+```bash
+omp plugin install @langfuse/pi-observability-plugin
+```
+
+On oh-my-pi, put the credentials file at `~/.omp/agent/langfuse.json`.
 
 ## Add your Langfuse credentials
 
