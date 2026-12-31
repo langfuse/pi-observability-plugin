@@ -979,6 +979,8 @@ export default function (pi: ExtensionAPI) {
       { asType: "span", ...(inheritedParent ? { parentSpanContext: inheritedParent.spanContext } : {}) },
     );
 
+    if (ctx.model?.id) root.otelSpan.setAttribute(LangfuseOtelSpanAttributes.OBSERVATION_MODEL, ctx.model.id);
+
     state = {
       root,
       turnNumber,

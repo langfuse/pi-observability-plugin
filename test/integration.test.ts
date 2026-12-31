@@ -152,6 +152,7 @@ describe("integration: pi -> extension -> Langfuse export", () => {
       assert.equal(root.parentSpanId, undefined);
       assert.equal(root.attrs["langfuse.observation.type"], "span");
       assert.equal(root.attrs["langfuse.trace.name"], "Pi Turn");
+      assert.equal(root.attrs["langfuse.observation.model.name"], "mock-gpt-1");
       assert.equal(root.attrs["user.id"], "test-user");
       assert.ok(root.attrs["session.id"], "sessionId must be set");
       assert.deepEqual(root.attrs["langfuse.trace.tags"], ["pi"]);
