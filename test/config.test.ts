@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -15,6 +15,8 @@ const CONFIG_VARS = [
   "LANGFUSE_RELEASE",
   "LANGFUSE_TRACING_ENABLED",
   "PI_CODING_AGENT_DIR",
+  "PI_LANGFUSE_TRACE_NAME",
+  "LANGFUSE_MEDIA_UPLOAD_ENABLED",
 ];
 
 describe("loadConfig", () => {
@@ -98,5 +100,99 @@ describe("loadConfig", () => {
     const config = loadConfig();
     assert.equal(config?.userId, undefined);
     assert.equal(config?.environment, undefined);
+  });
+  describe("key files", () => {
+    const writeKey = (name: string, key: string) => {
+      const path = join(agentDir, name);
+      writeFileSync(path, key);
+      return path;
+    };
+
+    it("reads keys from files named in the config file and trims the newline", () => {
+      writeConfigFile({
+        publicKeyFile: writeKey("pk", "pk-lf-from-file\n"),
+        secretKeyFile: writeKey("sk", "sk-lf-from-file\n"),
+      });
+      const config = loadConfig();
+      assert.equal(config?.publicKey, "pk-lf-from-file");
+      assert.equal(config?.secretKey, "sk-lf-from-file");
+    });
+
+    it("resolves relative key file paths against the agent dir", () => {
+      writeKey("pk", "pk-lf-rel");
+      writeKey("sk", "sk-lf-rel");
+      writeConfigFile({ publicKeyFile: "pk", secretKeyFile: "./sk" });
+      assert.equal(loadConfig()?.secretKey, "sk-lf-rel");
+    });
+
+    it("expands ~ in key file paths", () => {
+      const savedHome = process.env.HOME;
+      process.env.HOME = agentDir;
+      try {
+        mkdirSync(join(agentDir, "secrets"));
+        writeKey("secrets/pk", "pk-lf-home");
+        writeKey("secrets/sk", "sk-lf-home");
+        writeConfigFile({ publicKeyFile: "~/secrets/pk", secretKeyFile: "~/secrets/sk" });
+        assert.equal(loadConfig()?.publicKey, "pk-lf-home");
+      } finally {
+        process.env.HOME = savedHome;
+      }
+    });
+
+    it("prefers env vars and inline keys over key files", () => {
+      writeConfigFile({
+        secretKey: "sk-lf-inline",
+        publicKeyFile: writeKey("pk", "pk-lf-from-file"),
+        secretKeyFile: writeKey("sk", "sk-lf-from-file"),
+      });
+      process.env.LANGFUSE_PUBLIC_KEY = "pk-lf-env";
+      const config = loadConfig();
+      assert.equal(config?.publicKey, "pk-lf-env");
+      assert.equal(config?.secretKey, "sk-lf-inline");
+    });
+
+    it("disables tracing and reports which key file is unreadable", () => {
+      writeConfigFile({
+        publicKeyFile: writeKey("pk", "pk-lf-from-file"),
+        secretKeyFile: join(agentDir, "missing"),
+      });
+      const problems: string[] = [];
+      assert.equal(loadConfig(problems), undefined);
+      assert.deepEqual(problems, ["secretKeyFile unreadable"]);
+    });
+
+    it("treats an empty key file as unreadable", () => {
+      writeConfigFile({ publicKeyFile: writeKey("pk", "pk-lf-x"), secretKeyFile: writeKey("sk", "\n") });
+      const problems: string[] = [];
+      assert.equal(loadConfig(problems), undefined);
+      assert.deepEqual(problems, ["secretKeyFile unreadable"]);
+    });
+  });
+
+  describe("trace settings", () => {
+    const keys = { publicKey: "pk-lf-x", secretKey: "sk-lf-x" };
+
+    it("defaults to no trace name template and media uploads on", () => {
+      writeConfigFile(keys);
+      const config = loadConfig();
+      assert.equal(config?.traceName, undefined);
+      assert.equal(config?.mediaUploadEnabled, true);
+    });
+
+    it("reads the trace name template and media flag from the config file", () => {
+      writeConfigFile({ ...keys, traceName: "{repo} · pi", mediaUploadEnabled: false });
+      const config = loadConfig();
+      assert.equal(config?.traceName, "{repo} · pi");
+      assert.equal(config?.mediaUploadEnabled, false);
+    });
+
+    it("lets env vars override the file's trace settings", () => {
+      writeConfigFile({ ...keys, traceName: "file", mediaUploadEnabled: false });
+      process.env.PI_LANGFUSE_TRACE_NAME = "env";
+      process.env.LANGFUSE_MEDIA_UPLOAD_ENABLED = "true";
+      const config = loadConfig();
+      assert.equal(config?.traceName, "env");
+      assert.equal(config?.mediaUploadEnabled, true);
+    });
   });
 });

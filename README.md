@@ -65,6 +65,35 @@ plugin uses `https://cloud.langfuse.com` (EU region). `userId`, `environment`
 and `release` are optional labels that let you segment traces by teammate, stage
 or version. Keep the file private, because it holds a secret key.
 
+### Keep the keys in separate files
+
+If a secret manager (for example sops-nix or agenix) already writes your keys
+to files, point at those files instead of copying the keys:
+
+```json
+{
+  "publicKeyFile": "~/.config/sops-nix/secrets/langfuse-public-key",
+  "secretKeyFile": "~/.config/sops-nix/secrets/langfuse-secret-key",
+  "baseUrl": "https://langfuse.example.com"
+}
+```
+
+The plugin reads each key file at startup and trims the trailing newline. `~`
+expands to your home directory, and relative paths resolve against the pi agent
+directory. An inline `publicKey` or `secretKey` wins over its `*File` field. If
+a key file is missing or empty, tracing stays off and the status line names the
+field, for example `langfuse: off (secretKeyFile unreadable)`. The config file
+then holds no secrets and can be kept in version control.
+
+### Trace settings
+
+The config file also accepts these optional settings:
+
+| Field                | Description                                                                                                                                  | Env var                         |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `traceName`          | Trace name template. Placeholders: `{project}`, `{repo}`, `{branch}`, `{worktree}` (for example `"{repo} · {branch} · pi"`). Unset, traces are named `Pi Turn` | `PI_LANGFUSE_TRACE_NAME`        |
+| `mediaUploadEnabled` | `false` stops image uploads, for example when clients cannot reach the media storage of a self-hosted Langfuse. Defaults to `true`            | `LANGFUSE_MEDIA_UPLOAD_ENABLED` |
+
 Alternatively, set your credentials with environment variables:
 
 ```bash

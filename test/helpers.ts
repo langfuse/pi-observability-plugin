@@ -450,6 +450,7 @@ export function runPi(
         LANGFUSE_RELEASE: undefined,
         LANGFUSE_TRACING_ENABLED: undefined,
         OTEL_SERVICE_NAME: undefined,
+        PI_LANGFUSE_TRACE_NAME: undefined,
         OTEL_RESOURCE_ATTRIBUTES: undefined,
         // A test run must not get a parent trace from this test process.
         LANGFUSE_PI_TRACEPARENT: undefined,

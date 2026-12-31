@@ -1,6 +1,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   type ExtensionAPI,
   type ExtensionContext,
@@ -31,13 +32,6 @@ const COMPACTION_OBSERVATION_NAME = "Compaction";
 const BRANCH_SUMMARY_OBSERVATION_NAME = "Branch Summary";
 const TOOL_USAGE_OBSERVATION_NAME = "Tool LLM Usage";
 const BASE_TAGS = ["pi"];
-
-// A data: URI is only worth emitting if the processor swaps it for a media
-// reference; with uploads off it stays in the span as full base64.
-const EMIT_IMAGE_MEDIA = (() => {
-  const raw = process.env.LANGFUSE_MEDIA_UPLOAD_ENABLED?.trim().toLowerCase();
-  return raw ? !["false", "0"].includes(raw) : true;
-})();
 
 const ENV_TRACEPARENT = "LANGFUSE_PI_TRACEPARENT";
 const ENV_PARENT_TRACE_ID = "LANGFUSE_PI_PARENT_TRACE_ID";
@@ -108,6 +102,46 @@ function readParentIds(env: NodeJS.ProcessEnv): ParentIds | undefined {
 }
 
 // ---------------------------------------------------------------------------
+// Trace name
+// ---------------------------------------------------------------------------
+
+export type TraceNameFields = Partial<Record<"project" | "repo" | "branch" | "worktree", string>>;
+
+export const GIT_LOCATION_ARGS = [
+  "rev-parse",
+  "--path-format=absolute",
+  "--git-dir",
+  "--git-common-dir",
+  "--show-toplevel",
+];
+
+/**
+ * Read `git rev-parse` output for GIT_LOCATION_ARGS. {repo} is the main
+ * repository folder, the same in every linked worktree; {worktree} is the
+ * linked worktree folder and stays empty in the main checkout.
+ */
+export function parseGitLocation(stdout: string): TraceNameFields {
+  const [gitDir, commonDir, toplevel] = stdout.trim().split("\n").map((line) => line.trim());
+  if (!gitDir || !commonDir || !toplevel) return {};
+  // Main checkout or submodule: the checkout itself names the repository.
+  if (gitDir === commonDir) return { repo: basename(toplevel), worktree: "" };
+  // Linked worktree: name the repository that owns the shared git dir.
+  const repo =
+    basename(commonDir) === ".git" ? basename(dirname(commonDir)) : basename(commonDir).replace(/\.git$/, "");
+  return { repo, worktree: basename(toplevel) };
+}
+
+/** Render a trace name template; unknown placeholders render empty. */
+export function renderTraceName(template: string, fields: TraceNameFields): string {
+  const name = template
+    .replace(/\{(\w+)\}/g, (_match, key: string) =>
+      Object.hasOwn(fields, key) ? (fields[key as keyof TraceNameFields] ?? "") : "",
+    )
+    .trim();
+  return name || TRACE_NAME;
+}
+
+// ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
@@ -118,25 +152,46 @@ export interface LangfuseConfig {
   userId?: string;
   environment?: string;
   release?: string;
+  traceName?: string;
+  mediaUploadEnabled: boolean;
 }
 
-export function loadConfig(): LangfuseConfig | undefined {
+type ConfigFile = Partial<Record<keyof LangfuseConfig | "publicKeyFile" | "secretKeyFile", unknown>>;
+
+/**
+ * Resolves the config from env vars first, then `<agent-dir>/langfuse.json`.
+ * The file can name key files (`publicKeyFile`, `secretKeyFile`) instead of
+ * holding keys inline, so secrets never need to live in env vars or in the
+ * file itself. Problems that disable tracing are pushed onto `problems`.
+ */
+export function loadConfig(problems: string[] = []): LangfuseConfig | undefined {
   // Kill switch: wins over both env keys and the config file.
   if ((process.env.LANGFUSE_TRACING_ENABLED ?? "").trim().toLowerCase() === "false") {
     return undefined;
   }
-  const file = readConfigFile();
+  const agentDir = getAgentDir();
+  const file = readConfigFile(agentDir);
   const asTrimmedString = (v: unknown): string | undefined =>
     typeof v === "string" && v.trim() ? v.trim() : undefined;
+  const fromKeyFile = (field: "publicKeyFile" | "secretKeyFile"): string | undefined => {
+    const path = asTrimmedString(file[field]);
+    if (!path) return undefined;
+    const key = readKeyFile(path, agentDir);
+    if (!key) problems.push(`${field} unreadable`);
+    return key;
+  };
 
-  const publicKey = process.env.LANGFUSE_PUBLIC_KEY?.trim() || asTrimmedString(file.publicKey);
-  const secretKey = process.env.LANGFUSE_SECRET_KEY?.trim() || asTrimmedString(file.secretKey);
+  const publicKey =
+    process.env.LANGFUSE_PUBLIC_KEY?.trim() || asTrimmedString(file.publicKey) || fromKeyFile("publicKeyFile");
+  const secretKey =
+    process.env.LANGFUSE_SECRET_KEY?.trim() || asTrimmedString(file.secretKey) || fromKeyFile("secretKeyFile");
   if (!publicKey || !secretKey) return undefined;
   const baseUrl =
     process.env.LANGFUSE_BASE_URL?.trim() ||
     process.env.LANGFUSE_HOST?.trim() ||
     asTrimmedString(file.baseUrl) ||
     "https://cloud.langfuse.com";
+  const mediaUploadEnv = process.env.LANGFUSE_MEDIA_UPLOAD_ENABLED?.trim().toLowerCase();
   return {
     publicKey,
     secretKey,
@@ -144,12 +199,16 @@ export function loadConfig(): LangfuseConfig | undefined {
     userId: process.env.LANGFUSE_USER_ID?.trim() || asTrimmedString(file.userId),
     environment: process.env.LANGFUSE_TRACING_ENVIRONMENT?.trim() || asTrimmedString(file.environment),
     release: process.env.LANGFUSE_RELEASE?.trim() || asTrimmedString(file.release),
+    traceName: process.env.PI_LANGFUSE_TRACE_NAME?.trim() || asTrimmedString(file.traceName),
+    mediaUploadEnabled: mediaUploadEnv
+      ? !["false", "0"].includes(mediaUploadEnv)
+      : file.mediaUploadEnabled !== false,
   };
 }
 
-function readConfigFile(): Partial<Record<keyof LangfuseConfig, unknown>> {
+function readConfigFile(agentDir: string): ConfigFile {
   try {
-    const path = join(getAgentDir(), "langfuse.json");
+    const path = join(agentDir, "langfuse.json");
     if (!existsSync(path)) return {};
     const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
     return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
@@ -159,6 +218,22 @@ function readConfigFile(): Partial<Record<keyof LangfuseConfig, unknown>> {
     );
     return {};
   }
+}
+
+// `~` expands to the home dir; relative paths resolve against the agent dir.
+function readKeyFile(path: string, agentDir: string): string | undefined {
+  const expanded = path === "~" || path.startsWith("~/") ? join(homedir(), path.slice(1)) : path;
+  const resolved = resolve(agentDir, expanded);
+  try {
+    const key = readFileSync(resolved, "utf8").trim();
+    if (key) return key;
+    console.error(`[pi-langfuse] Key file is empty: ${resolved}`);
+  } catch (error) {
+    console.error(
+      `[pi-langfuse] Cannot read key file ${resolved}: ${(error as NodeJS.ErrnoException).code ?? (error as Error).message}`,
+    );
+  }
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -622,6 +697,7 @@ function createRuntime(
     baseUrl: config.baseUrl,
     environment: config.environment,
     release: config.release,
+    mediaUploadEnabled: config.mediaUploadEnabled,
     mask: ({ data }) => redactSecrets(data),
     shouldExportSpan: ({ otelSpan }) => isLangfuseSpan(otelSpan),
   });
@@ -675,11 +751,12 @@ const debug = (...args: unknown[]) => {
 
 export default function (pi: ExtensionAPI) {
   debug("factory start");
-  const config = loadConfig();
+  const problems: string[] = [];
+  const config = loadConfig(problems);
   if (!config) {
     pi.on("session_start", (_event, ctx) => {
       if (ctx.hasUI) {
-        ctx.ui.setStatus("langfuse", "langfuse: off (no keys)");
+        ctx.ui.setStatus("langfuse", `langfuse: off (${problems.join(", ") || "no keys"})`);
       }
     });
     return;
@@ -689,6 +766,7 @@ export default function (pi: ExtensionAPI) {
   let state: PromptState | undefined;
   let traceAttributes: TraceAttributes = {};
   let gitBranch: string | undefined;
+  let gitLocation: TraceNameFields = {};
   let sessionHadImages = false;
   let fallbackTurnCounter = 0;
   let lastPromptText = "";
@@ -777,7 +855,9 @@ export default function (pi: ExtensionAPI) {
   const finalizeRoot = (opts: { cancelled: boolean }) => {
     if (!state) return;
     closeDanglingObservations("interrupted");
-    const media = EMIT_IMAGE_MEDIA ? state.turnImages : [];
+    // A data: URI is only worth emitting if the processor swaps it for a media
+    // reference; with uploads off it stays in the span as full base64.
+    const media = config.mediaUploadEnabled ? state.turnImages : [];
     if (media.length) sessionHadImages = true;
     state.root.update({
       input: media.length ? { role: "user", content: toMultimodalContent(state.userText, media) } : undefined,
@@ -832,7 +912,26 @@ export default function (pi: ExtensionAPI) {
     } catch {
       gitBranch = undefined;
     }
+    if (config.traceName) {
+      try {
+        const result = await pi.exec("git", GIT_LOCATION_ARGS, { timeout: 1000 });
+        gitLocation = result.code === 0 ? parseGitLocation(result.stdout) : {};
+      } catch {
+        gitLocation = {};
+      }
+    }
   });
+
+  const traceName = (cwd: string): string => {
+    if (!config.traceName) return TRACE_NAME;
+    const project = basename(cwd);
+    return renderTraceName(config.traceName, {
+      project,
+      repo: project,
+      ...(gitBranch ? { branch: gitBranch } : {}),
+      ...gitLocation,
+    });
+  };
 
   pi.on("before_agent_start", (event, ctx) => {
     debug("before_agent_start");
@@ -850,7 +949,7 @@ export default function (pi: ExtensionAPI) {
     traceAttributes = externalTrace
       ? {}
       : {
-          ...(isSubagent ? {} : { [LangfuseOtelSpanAttributes.TRACE_NAME]: TRACE_NAME }),
+          ...(isSubagent ? {} : { [LangfuseOtelSpanAttributes.TRACE_NAME]: traceName(ctx.cwd) }),
           [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: isSubagent
             ? (inheritedParent!.sessionId ?? sessionId)
             : sessionId,
@@ -879,6 +978,8 @@ export default function (pi: ExtensionAPI) {
       },
       { asType: "span", ...(inheritedParent ? { parentSpanContext: inheritedParent.spanContext } : {}) },
     );
+
+    if (ctx.model?.id) root.otelSpan.setAttribute(LangfuseOtelSpanAttributes.OBSERVATION_MODEL, ctx.model.id);
 
     state = {
       root,
